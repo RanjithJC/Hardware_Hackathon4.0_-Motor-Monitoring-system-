@@ -1,0 +1,699 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include "driver/i2s.h"
+#include <math.h>
+
+// =====================================================
+// MACHINEGUARD - ESP32-C3
+// =====================================================
+
+// ---------------- PIN CONFIGURATION ------------------
+
+#define SDA_PIN       4
+#define SCL_PIN       5
+
+#define DS18B20_PIN   3
+#define ACS_PIN       1
+#define BUZZER_PIN    2
+
+#define MIC_SCK       6
+#define MIC_SD        7
+#define MIC_WS        10
+
+// ---------------- I2C DEVICES ------------------------
+
+#define MPU_ADDR      0x68
+#define OLED_ADDR     0x3C
+
+// ---------------- OLED CONFIGURATION -----------------
+
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1
+);
+
+// ---------------- TEMPERATURE SENSOR -----------------
+
+OneWire oneWire(DS18B20_PIN);
+DallasTemperature temperatureSensor(&oneWire);
+
+// ---------------- I2S MICROPHONE ---------------------
+
+#define I2S_PORT       I2S_NUM_0
+#define MIC_SAMPLES    512
+
+int32_t micSamples[MIC_SAMPLES];
+
+// ---------------- THRESHOLDS -------------------------
+
+// Adjust these after collecting normal machine readings.
+
+const float TEMP_LIMIT = 60.0;       // Celsius
+const float VIB_LIMIT = 0.15;        // g RMS
+const float CURRENT_LIMIT = 5.0;    // Amperes
+const float SOUND_LIMIT = 250000.0; // Provisional raw RMS
+
+// ACS712: assumed 20A version.
+// 5A version = 0.185
+// 20A version = 0.100
+// 30A version = 0.066
+const float ACS_SENSITIVITY = 0.100;
+
+// ACS712 external divider: 10k top, 20k bottom.
+// ADC voltage is 2/3 of ACS712 output.
+const float ACS_DIVIDER_FACTOR = 1.5;
+
+// MPU6050-compatible scale assumptions
+const float ACCEL_SCALE = 16384.0;
+const float GYRO_SCALE = 131.0;
+
+// ---------------- SENSOR VARIABLES -------------------
+
+float temperatureC = 0;
+float vibrationRMS = 0;
+float currentRMS = 0;
+float acousticRMS = 0;
+
+float gyroXOffset = 0;
+float gyroYOffset = 0;
+float gyroZOffset = 0;
+
+float gyroX = 0;
+float gyroY = 0;
+float gyroZ = 0;
+
+float acsZeroVoltage = 0;
+
+bool mpuAvailable = false;
+bool oledAvailable = false;
+bool micAvailable = false;
+
+bool temperatureAlarm = false;
+bool vibrationAlarm = false;
+bool currentAlarm = false;
+bool acousticAlarm = false;
+
+// ---------------- TIMERS ------------------------------
+
+unsigned long lastDisplayUpdate = 0;
+unsigned long lastTemperatureRequest = 0;
+unsigned long lastTemperatureRead = 0;
+
+bool temperatureConversionPending = false;
+
+// =====================================================
+// MPU REGISTER FUNCTIONS
+// =====================================================
+
+void writeMPU(byte reg, byte value) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+byte readMPU(byte reg) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+
+  if (Wire.endTransmission(false) != 0) {
+    return 0xFF;
+  }
+
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)1) != 1) {
+    return 0xFF;
+  }
+
+  return Wire.read();
+}
+
+int16_t readMPU16(byte reg) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+
+  if (Wire.endTransmission(false) != 0) {
+    return 0;
+  }
+
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)2) != 2) {
+    return 0;
+  }
+
+  uint8_t highByte = Wire.read();
+  uint8_t lowByte = Wire.read();
+
+  return (int16_t)((highByte << 8) | lowByte);
+}
+
+// =====================================================
+// MPU INITIALIZATION
+// =====================================================
+
+void initializeMPU() {
+
+  Serial.println("\nInitializing MPU...");
+
+  byte identity = readMPU(0x75);
+
+  Serial.print("MPU WHO_AM_I: 0x");
+  Serial.println(identity, HEX);
+
+  if (identity == 0xFF) {
+    Serial.println("MPU communication failed!");
+    mpuAvailable = false;
+    return;
+  }
+
+  // Wake sensor
+  writeMPU(0x6B, 0x01);
+
+  // Accelerometer +/- 2g
+  writeMPU(0x1C, 0x00);
+
+  // Gyroscope +/- 250 degrees/second
+  writeMPU(0x1B, 0x00);
+
+  // Digital low-pass filter
+  writeMPU(0x1A, 0x03);
+
+  delay(100);
+
+  mpuAvailable = true;
+
+  Serial.println("MPU responding.");
+}
+
+// =====================================================
+// GYROSCOPE CALIBRATION
+// =====================================================
+
+void calibrateGyroscope() {
+
+  if (!mpuAvailable) return;
+
+  Serial.println("\nKeep MPU stationary.");
+  Serial.println("Calibrating gyroscope...");
+
+  long sumX = 0;
+  long sumY = 0;
+  long sumZ = 0;
+
+  const int samples = 500;
+
+  for (int i = 0; i < samples; i++) {
+
+    sumX += readMPU16(0x43);
+    sumY += readMPU16(0x45);
+    sumZ += readMPU16(0x47);
+
+    delay(3);
+  }
+
+  gyroXOffset = sumX / (float)samples;
+  gyroYOffset = sumY / (float)samples;
+  gyroZOffset = sumZ / (float)samples;
+
+  Serial.println("Gyroscope calibration complete.");
+
+  Serial.print("GX offset: ");
+  Serial.println(gyroXOffset);
+
+  Serial.print("GY offset: ");
+  Serial.println(gyroYOffset);
+
+  Serial.print("GZ offset: ");
+  Serial.println(gyroZOffset);
+}
+
+// =====================================================
+// ACCELEROMETER AND VIBRATION
+// =====================================================
+
+void readVibration() {
+
+  if (!mpuAvailable) return;
+
+  const int samples = 64;
+
+  double sumSquares = 0;
+
+  for (int i = 0; i < samples; i++) {
+
+    float ax = readMPU16(0x3B) / ACCEL_SCALE;
+    float ay = readMPU16(0x3D) / ACCEL_SCALE;
+    float az = readMPU16(0x3F) / ACCEL_SCALE;
+
+    // Total acceleration magnitude
+    float magnitude = sqrt(
+      ax * ax +
+      ay * ay +
+      az * az
+    );
+
+    // Remove the approximate 1g gravity component
+    float dynamicAcceleration = magnitude - 1.0;
+
+    sumSquares +=
+      dynamicAcceleration * dynamicAcceleration;
+
+    delay(2);
+  }
+
+  vibrationRMS = sqrt(sumSquares / samples);
+
+  gyroX = (readMPU16(0x43) - gyroXOffset) / GYRO_SCALE;
+  gyroY = (readMPU16(0x45) - gyroYOffset) / GYRO_SCALE;
+  gyroZ = (readMPU16(0x47) - gyroZOffset) / GYRO_SCALE;
+}
+
+// =====================================================
+// ACS712 CALIBRATION
+// =====================================================
+
+float readACSVoltage() {
+
+  uint32_t total = 0;
+
+  for (int i = 0; i < 32; i++) {
+    total += analogRead(ACS_PIN);
+    delayMicroseconds(200);
+  }
+
+  float raw = total / 32.0;
+
+  // Approximate ADC conversion.
+  return (raw * 3.3 / 4095.0) * ACS_DIVIDER_FACTOR;
+}
+
+void calibrateACS() {
+
+  Serial.println("\nACS712 calibration.");
+  Serial.println("Ensure measured current is ZERO.");
+
+  delay(2000);
+
+  double total = 0;
+
+  for (int i = 0; i < 500; i++) {
+    total += readACSVoltage();
+  }
+
+  acsZeroVoltage = total / 500.0;
+
+  Serial.print("ACS zero voltage: ");
+  Serial.println(acsZeroVoltage, 4);
+}
+
+// =====================================================
+// ACS712 CURRENT MEASUREMENT
+// =====================================================
+
+void readCurrent() {
+
+  double sumSquares = 0;
+
+  const int samples = 128;
+
+  for (int i = 0; i < samples; i++) {
+
+    float voltage = readACSVoltage();
+
+    float difference = voltage - acsZeroVoltage;
+
+    sumSquares += difference * difference;
+  }
+
+  float voltageRMS = sqrt(sumSquares / samples);
+
+  currentRMS = voltageRMS / ACS_SENSITIVITY;
+}
+
+// =====================================================
+// DS18B20 TEMPERATURE
+// =====================================================
+
+void initializeTemperature() {
+
+  temperatureSensor.begin();
+
+  temperatureSensor.setResolution(12);
+  temperatureSensor.setWaitForConversion(false);
+
+  temperatureSensor.requestTemperatures();
+
+  lastTemperatureRequest = millis();
+  temperatureConversionPending = true;
+
+  Serial.println("DS18B20 initialized.");
+}
+
+void readTemperature() {
+
+  unsigned long now = millis();
+
+  if (temperatureConversionPending &&
+      now - lastTemperatureRequest >= 750) {
+
+    float value = temperatureSensor.getTempCByIndex(0);
+
+    if (value != DEVICE_DISCONNECTED_C &&
+        value >= -55 &&
+        value <= 125) {
+
+      temperatureC = value;
+    } else {
+      temperatureC = -127;
+    }
+
+    temperatureConversionPending = false;
+    lastTemperatureRead = now;
+  }
+
+  if (!temperatureConversionPending &&
+      now - lastTemperatureRead >= 1000) {
+
+    temperatureSensor.requestTemperatures();
+
+    lastTemperatureRequest = now;
+    temperatureConversionPending = true;
+  }
+}
+
+// =====================================================
+// G-SENSE I2S MICROPHONE
+// =====================================================
+
+void initializeMicrophone() {
+
+  Serial.println("\nInitializing G-SENSE microphone...");
+
+  i2s_config_t config = {};
+
+  config.mode = (i2s_mode_t)(
+    I2S_MODE_MASTER |
+    I2S_MODE_RX
+  );
+
+  config.sample_rate = 16000;
+  config.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  config.dma_buf_count = 4;
+  config.dma_buf_len = 256;
+  config.use_apll = false;
+  config.tx_desc_auto_clear = false;
+  config.fixed_mclk = 0;
+
+  i2s_pin_config_t pins = {};
+
+  pins.bck_io_num = MIC_SCK;
+  pins.ws_io_num = MIC_WS;
+  pins.data_out_num = I2S_PIN_NO_CHANGE;
+  pins.data_in_num = MIC_SD;
+
+  esp_err_t result = i2s_driver_install(
+    I2S_PORT,
+    &config,
+    0,
+    NULL
+  );
+
+  if (result != ESP_OK) {
+
+    Serial.print("I2S driver error: ");
+    Serial.println(result);
+
+    micAvailable = false;
+    return;
+  }
+
+  result = i2s_set_pin(I2S_PORT, &pins);
+
+  if (result != ESP_OK) {
+
+    Serial.print("I2S pin error: ");
+    Serial.println(result);
+
+    micAvailable = false;
+    return;
+  }
+
+  i2s_zero_dma_buffer(I2S_PORT);
+
+  micAvailable = true;
+
+  Serial.println("G-SENSE initialized.");
+}
+
+// =====================================================
+// ACOUSTIC MEASUREMENT
+// =====================================================
+
+void readAcoustic() {
+
+  if (!micAvailable) return;
+
+  size_t bytesRead = 0;
+
+  esp_err_t result = i2s_read(
+    I2S_PORT,
+    micSamples,
+    sizeof(micSamples),
+    &bytesRead,
+    portMAX_DELAY
+  );
+
+  if (result != ESP_OK || bytesRead == 0) return;
+
+  int count = bytesRead / sizeof(int32_t);
+
+  double sumSquares = 0;
+
+  for (int i = 0; i < count; i++) {
+
+    // ICS-43434 provides 24-bit audio data.
+    int32_t sample = micSamples[i] >> 8;
+
+    sumSquares +=
+      (double)sample * (double)sample;
+  }
+
+  acousticRMS = sqrt(sumSquares / count);
+}
+
+// =====================================================
+// ALARM MANAGEMENT
+// =====================================================
+
+void updateAlarms() {
+
+  temperatureAlarm =
+    (temperatureC >= 0 && temperatureC > TEMP_LIMIT);
+
+  vibrationAlarm =
+    (vibrationRMS > VIB_LIMIT);
+
+  currentAlarm =
+    (currentRMS > CURRENT_LIMIT);
+
+  acousticAlarm =
+    (acousticRMS > SOUND_LIMIT);
+
+  bool alarm =
+    temperatureAlarm ||
+    vibrationAlarm ||
+    currentAlarm ||
+    acousticAlarm;
+
+  digitalWrite(BUZZER_PIN, alarm ? HIGH : LOW);
+}
+
+// =====================================================
+// OLED DISPLAY
+// =====================================================
+
+void updateDisplay() {
+
+  if (!oledAvailable) return;
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("MACHINEGUARD");
+
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  display.setCursor(0, 14);
+  display.print("TEMP: ");
+
+  if (temperatureC == -127) {
+    display.println("ERROR");
+  } else {
+    display.print(temperatureC, 1);
+    display.println(" C");
+  }
+
+  display.setCursor(0, 26);
+  display.print("VIB: ");
+  display.print(vibrationRMS, 3);
+  display.println(" g");
+
+  display.setCursor(0, 38);
+  display.print("CURRENT: ");
+  display.print(currentRMS, 2);
+  display.println(" A");
+
+  display.setCursor(0, 50);
+  display.print("SOUND: ");
+  display.print(acousticRMS, 0);
+
+  display.display();
+}
+
+// =====================================================
+// SERIAL MONITOR
+// =====================================================
+
+void printReadings() {
+
+  Serial.println("\n========== MACHINEGUARD ==========");
+
+  Serial.print("Temperature: ");
+  Serial.print(temperatureC);
+  Serial.println(" C");
+
+  Serial.print("Vibration RMS: ");
+  Serial.print(vibrationRMS, 4);
+  Serial.println(" g");
+
+  Serial.print("Current RMS: ");
+  Serial.print(currentRMS, 3);
+  Serial.println(" A");
+
+  Serial.print("Acoustic RMS: ");
+  Serial.println(acousticRMS);
+
+  Serial.print("Gyroscope: ");
+  Serial.print(gyroX, 2);
+  Serial.print(" | ");
+  Serial.print(gyroY, 2);
+  Serial.print(" | ");
+  Serial.println(gyroZ, 2);
+
+  Serial.println("----------------------------------");
+
+  if (temperatureAlarm) Serial.println("WARNING: HIGH TEMPERATURE");
+  if (vibrationAlarm) Serial.println("WARNING: EXCESS VIBRATION");
+  if (currentAlarm) Serial.println("WARNING: HIGH CURRENT");
+  if (acousticAlarm) Serial.println("WARNING: ACOUSTIC ANOMALY");
+
+  if (!temperatureAlarm &&
+      !vibrationAlarm &&
+      !currentAlarm &&
+      !acousticAlarm) {
+
+    Serial.println("STATUS: NORMAL");
+  }
+
+  Serial.println("==================================");
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(1500);
+
+  Serial.println("\n");
+  Serial.println("================================");
+  Serial.println("       MACHINEGUARD");
+  Serial.println(" Predictive Maintenance System");
+  Serial.println("================================");
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(ACS_PIN, ADC_11db);
+
+  // I2C initialization
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+
+  // OLED initialization
+  oledAvailable = display.begin(
+    SSD1306_SWITCHCAPVCC,
+    OLED_ADDR
+  );
+
+  if (oledAvailable) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 0);
+    display.println("MACHINEGUARD");
+    display.println("Initializing...");
+    display.display();
+  } else {
+    Serial.println("OLED initialization failed.");
+  }
+
+  // Initialize sensors
+  initializeMPU();
+
+  initializeTemperature();
+
+  initializeMicrophone();
+
+  // Calibration
+  calibrateGyroscope();
+
+  calibrateACS();
+
+  Serial.println("\nAll initialization steps completed.");
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+
+  readTemperature();
+
+  readVibration();
+
+  readCurrent();
+
+  readAcoustic();
+
+  updateAlarms();
+
+  unsigned long now = millis();
+
+  if (now - lastDisplayUpdate >= 1000) {
+
+    lastDisplayUpdate = now;
+
+    updateDisplay();
+
+    printReadings();
+  }
+}
