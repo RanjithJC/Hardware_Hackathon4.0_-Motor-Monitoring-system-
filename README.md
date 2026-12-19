@@ -94,11 +94,11 @@ The Glyph C3 symbol comes from the PCB Cupid hardware library (`pcbcupid_symbol_
 
 ---
 
-## 4. Photos and demo video
+## 4. Demo video
 
 | Item | Link |
 |---|---|
-| Demo video | 
+| Demo video | https://drive.google.com/file/d/1PQnYc3M0u0gk3MiYMk11kppALkp1vide/view?usp=drivesdk
 ---
 
 ## 5. FirmGen task list screenshots
